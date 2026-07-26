@@ -32,6 +32,9 @@ static DWORD    g_watchdogTID    = 0;
 static DWORD    g_selfTID        = 0;
 static DWORD    g_T32F_Addr      = 0;
 static BYTE     g_T32F_Bytes[32] = {0};
+static char     g_cleanImagePath[MAX_PATH] = {0};
+static volatile LONG g_restartAttempted = 0;
+static volatile DWORD g_restartCreateTID = 0;
 
 typedef struct { const char* dll; const char* fn; BYTE orig[5]; PVOID tramp; } HK;
 #define NH 21
@@ -43,13 +46,29 @@ static int  xcmp(const void* a, const void* b, DWORD n){const BYTE*A=(const BYTE
 static int  xstricmp(const char* a, const char* b){while(*a&&*b){char ca=*a,cb=*b;if(ca>='A'&&ca<='Z')ca+=32;if(cb>='A'&&cb<='Z')cb+=32;if(ca!=cb)return ca-cb;a++;b++;}return*a-*b;}
 static int  HasChars(const char* p){for(;*p;p++)if((*p=='\\'||*p=='/')&&(p[1]=='c'||p[1]=='C')&&(p[2]=='h'||p[2]=='H')&&(p[3]=='a'||p[3]=='A')&&(p[4]=='r'||p[4]=='R')&&(p[5]=='s'||p[5]=='S')&&(p[6]=='\\'||p[6]=='/'))return 1;return 0;}
 
-static int  IsSelf(const char* p){const char* n=p;for(;*p;p++)if(*p=='\\'||*p=='/')n=p+1;return xstricmp(n,"syren.dll")==0;}
+static int  IsSelf(const char* p){
+    if(!p)return 0;
+    const char* n=p;for(const char* q=p;*q;q++)if(*q=='\\'||*q=='/')n=q+1;
+    if(xstricmp(n,"syren.dll")==0)return 1;
+    if(xstricmp(n,"player.dll")!=0||!g_szSelfPath[0])return 0;
+    char a[MAX_PATH],b[MAX_PATH];
+    const char* pa=p;for(const char* q=p;*q;q++)if(*q=='\\'||*q=='/')pa=q+1;
+    int plen=(int)(pa-p);if(plen<=0||plen>=MAX_PATH)return 0;
+    for(int i=0;i<plen;i++)a[i]=p[i];a[plen]=0;
+    const char* sb=g_szSelfPath;const char* sa=sb;
+    for(const char* q=sb;*q;q++)if(*q=='\\'||*q=='/')sa=q+1;
+    int slen=(int)(sa-sb);if(slen<=0||slen>=MAX_PATH)return 0;
+    for(int i=0;i<slen;i++)b[i]=sb[i];b[slen]=0;
+    return xstricmp(a,b)==0;
+}
+static int  BuildSiblingPath(const char* name,char out[MAX_PATH]){if(!name||!out||!g_szSelfPath[0])return 0;lstrcpynA(out,g_szSelfPath,MAX_PATH);char* file=out;for(char*p=out;*p;p++)if(*p=='\\'||*p=='/')file=p+1;*file=0;if(lstrlenA(out)+lstrlenA(name)+1>=MAX_PATH)return 0;lstrcatA(out,name);return 1;}
 extern "C" void* memcpy(void* d,const void* s,size_t n){char*D=(char*)d;const char*S=(const char*)s;while(n--)*D++=*S++;return d;}
 extern "C" void* memset(void* d,int v,size_t n){char*D=(char*)d;while(n--)*D++=(char)v;return d;}
 
 static PVOID AllocNear(PVOID t){for(int a=0;a<512;a++){DWORD b=((DWORD)t&0xFFFF0000)-(a<<16);if(b<0x10000)break;PVOID m=VirtualAlloc((PVOID)b,64,MEM_COMMIT|MEM_RESERVE,PAGE_EXECUTE_READWRITE);if(m)return m;}return VirtualAlloc(NULL,64,MEM_COMMIT|MEM_RESERVE,PAGE_EXECUTE_READWRITE);}
 static void AddHook(const char* dll,const char* fn,PVOID hook){if(g_nh>=NH)return;HMODULE h=GetModuleHandleA(dll);if(!h)return;PVOID tgt=GetProcAddress(h,fn);if(!tgt)return;HK*H=&g_hk[g_nh];H->dll=dll;H->fn=fn;xmc(H->orig,tgt,5);PVOID tr=AllocNear(tgt);if(!tr)return;BYTE*p=(BYTE*)tr;xmc(p,H->orig,5);p[5]=0xE9;*(DWORD*)(p+6)=(DWORD)tgt+5-(DWORD)tr-10;H->tramp=tr;DWORD old;if(!VirtualProtect(tgt,5,PAGE_EXECUTE_READWRITE,&old))return;p=(BYTE*)tgt;p[0]=0xE9;*(DWORD*)(p+1)=(DWORD)hook-(DWORD)tgt-5;VirtualProtect(tgt,5,old,&old);g_nh++;}
 static PVOID T(int i){return(i<g_nh)?g_hk[i].tramp:NULL;}
+static PVOID FindTramp(const char* dll,const char* fn){for(int i=0;i<g_nh;i++)if(xstricmp(g_hk[i].dll,dll)==0&&xstricmp(g_hk[i].fn,fn)==0)return g_hk[i].tramp;return NULL;}
 
 /* 0 */ typedef HMODULE(WINAPI*LLA_t)(const char*);
 static HMODULE WINAPI LLA_Hk(const char* n){if(n&&HasChars(n)&&!IsSelf(n))return NULL;return((LLA_t)T(0))(n);}
@@ -68,7 +87,7 @@ static BOOL WINAPI CPA_Hk(const char*a,char*b,LPSECURITY_ATTRIBUTES c,LPSECURITY
 /* 7 */ typedef BOOL(WINAPI*CPW_t)(const WCHAR*,WCHAR*,LPSECURITY_ATTRIBUTES,LPSECURITY_ATTRIBUTES,BOOL,DWORD,PVOID,const WCHAR*,LPSTARTUPINFOW,LPPROCESS_INFORMATION);
 static BOOL WINAPI CPW_Hk(const WCHAR*a,WCHAR*b,LPSECURITY_ATTRIBUTES c,LPSECURITY_ATTRIBUTES d,BOOL e,DWORD f,PVOID g,const WCHAR*h,LPSTARTUPINFOW i,LPPROCESS_INFORMATION j){(void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h;(void)i;(void)j;SetLastError(5);return FALSE;}
 /* 8 */ typedef NTSTATUS(WINAPI*NCUP_t)(PHANDLE,PHANDLE,ACCESS_MASK,ACCESS_MASK,PVOID,PVOID,ULONG,ULONG,PVOID,PVOID,PVOID);
-static NTSTATUS WINAPI NCUP_Hk(PHANDLE a,PHANDLE b,ACCESS_MASK c,ACCESS_MASK d,PVOID e,PVOID f,ULONG g,ULONG h,PVOID i,PVOID j,PVOID k){(void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h;(void)i;(void)j;(void)k;return 0xC0000022;}
+static NTSTATUS WINAPI NCUP_Hk(PHANDLE a,PHANDLE b,ACCESS_MASK c,ACCESS_MASK d,PVOID e,PVOID f,ULONG g,ULONG h,PVOID i,PVOID j,PVOID k){if(g_restartCreateTID==GetCurrentThreadId()){NCUP_t original=(NCUP_t)FindTramp("ntdll.dll","NtCreateUserProcess");if(original)return original(a,b,c,d,e,f,g,h,i,j,k);}return 0xC0000022;}
 /* 9 */ typedef BOOL(WINAPI*TP_t)(HANDLE,UINT);
 static BOOL WINAPI TP_Hk(HANDLE h,UINT c){if(h==(HANDLE)-1||h==0){(void)c;return TRUE;}return((TP_t)T(9))(h,c);}
 /*10 */ typedef NTSTATUS(WINAPI*NTT_t)(HANDLE,NTSTATUS);
@@ -79,15 +98,6 @@ static BOOL WINAPI TT_Hk(HANDLE h,DWORD c){if(g_watchdogTID&&GetThreadId(h)==g_w
 static NTSTATUS WINAPI NOT_Hk(PHANDLE h,ACCESS_MASK a,PVOID o,HANDLE cid){if(g_watchdogTID&&cid){DWORD*p=(DWORD*)cid;if(p[1]==g_watchdogTID)return 0xC0000022;}return((NOT_t)T(12))(h,a,o,cid);}
 /*13 */ typedef NTSTATUS(WINAPI*NWVM_t)(HANDLE,PVOID,PVOID,SIZE_T,PSIZE_T);
 static NTSTATUS WINAPI NWVM_Hk(HANDLE pr,PVOID addr,PVOID buf,SIZE_T sz,PSIZE_T wr){DWORD a=(DWORD)addr;if(a>=CODE_BASE&&a<CODE_END)return 0xC0000022;if(a>=DATA_GUARD_START&&a<DATA_GUARD_END)return 0xC0000022;return((NWVM_t)T(13))(pr,addr,buf,sz,wr);}
-/*14 */ typedef HANDLE(WINAPI*OP_t)(DWORD,BOOL,DWORD);
-static HANDLE WINAPI OP_Hk(DWORD access,BOOL inherit,DWORD pid){
-    DWORD self=GetCurrentProcessId();
-    if(pid!=self&&(access&(PROCESS_VM_WRITE|PROCESS_VM_OPERATION|PROCESS_CREATE_THREAD|PROCESS_VM_READ))){
-        SetLastError(5);return NULL;
-    }
-    return((OP_t)T(14))(access,inherit,pid);
-}
-
 static void InstallAllHooks(void){
     AddHook("kernel32.dll","LoadLibraryA",         (PVOID)LLA_Hk);
     AddHook("kernel32.dll","LoadLibraryW",         (PVOID)LLW_Hk);
@@ -103,7 +113,6 @@ static void InstallAllHooks(void){
     AddHook("kernel32.dll","TerminateThread",      (PVOID)TT_Hk);
     AddHook("ntdll.dll",   "NtOpenThread",         (PVOID)NOT_Hk);
     AddHook("ntdll.dll",   "NtWriteVirtualMemory", (PVOID)NWVM_Hk);
-    AddHook("kernel32.dll","OpenProcess",           (PVOID)OP_Hk);
     }
 
 static void UnpatchKernel32(void){
@@ -171,15 +180,47 @@ static void ForceTimeUp(void){
 }
 
 static void RestoreAndInject(void){
-    const char* path=(const char*)ADDR_MUGEN_PATH;
+    static HMODULE playerModule=NULL;
+    static volatile LONG playerLoadAttempted=0;
+    const char* path=g_cleanImagePath;
+
+    if(!playerModule)playerModule=GetModuleHandleA("player.dll");
+    BYTE playerSelectPatch[6]={0};
+    int preservePlayerSelectPatch=playerModule!=NULL;
+    if(preservePlayerSelectPatch){
+        xmc(playerSelectPatch,(PVOID)0x0041080C,2);
+        xmc(playerSelectPatch+2,(PVOID)0x0041083D,2);
+        xmc(playerSelectPatch+4,(PVOID)0x00410880,2);
+    }
+
     HANDLE hFile=CreateFileA(path,GENERIC_READ,FILE_SHARE_READ,NULL,OPEN_EXISTING,0,NULL);
     if(hFile==INVALID_HANDLE_VALUE)return;
     IMAGE_DOS_HEADER dos;IMAGE_NT_HEADERS nt;DWORD br;
     ReadFile(hFile,&dos,sizeof(dos),&br,NULL);SetFilePointer(hFile,dos.e_lfanew,NULL,FILE_BEGIN);
     ReadFile(hFile,&nt,sizeof(nt),&br,NULL);
     WORD ns=nt.FileHeader.NumberOfSections;IMAGE_SECTION_HEADER sh;BYTE sn[9];
-    for(int i=0;i<(int)ns;i++){ReadFile(hFile,&sh,sizeof(sh),&br,NULL);if(sh.SizeOfRawData==0)continue;xmc(sn,sh.Name,8);sn[8]=0;if(sn[0]!='.'||sn[1]!='t')continue;DWORD va=nt.OptionalHeader.ImageBase+sh.VirtualAddress;if(va<CODE_BASE||va>=CODE_END)continue;BYTE*buf=(BYTE*)HeapAlloc(GetProcessHeap(),0,sh.SizeOfRawData);if(!buf)continue;SetFilePointer(hFile,sh.PointerToRawData,NULL,FILE_BEGIN);ReadFile(hFile,buf,sh.SizeOfRawData,&br,NULL);DWORD old;VirtualProtect((PVOID)va,sh.SizeOfRawData,PAGE_EXECUTE_READWRITE,&old);xmc((PVOID)va,buf,sh.SizeOfRawData);if(ADDR_KO_PATCH>=va&&ADDR_KO_PATCH<va+sh.SizeOfRawData){BYTE v3=3;xmc((PVOID)ADDR_KO_PATCH,&v3,1);}VirtualProtect((PVOID)va,sh.SizeOfRawData,old,&old);HeapFree(GetProcessHeap(),0,buf);}
+    for(int i=0;i<(int)ns;i++){ReadFile(hFile,&sh,sizeof(sh),&br,NULL);if(sh.SizeOfRawData==0)continue;xmc(sn,sh.Name,8);sn[8]=0;if(sn[0]!='.'||sn[1]!='t')continue;DWORD va=nt.OptionalHeader.ImageBase+sh.VirtualAddress;if(va<CODE_BASE||va>=CODE_END)continue;BYTE*buf=(BYTE*)HeapAlloc(GetProcessHeap(),0,sh.SizeOfRawData);if(!buf)continue;SetFilePointer(hFile,sh.PointerToRawData,NULL,FILE_BEGIN);ReadFile(hFile,buf,sh.SizeOfRawData,&br,NULL);DWORD old;VirtualProtect((PVOID)va,sh.SizeOfRawData,PAGE_EXECUTE_READWRITE,&old);xmc((PVOID)va,buf,sh.SizeOfRawData);if(ADDR_KO_PATCH>=va&&ADDR_KO_PATCH<va+sh.SizeOfRawData){BYTE v3=3;xmc((PVOID)ADDR_KO_PATCH,&v3,1);}if(preservePlayerSelectPatch&&0x0041080C>=va&&0x00410880+2<=va+sh.SizeOfRawData){xmc((PVOID)0x0041080C,playerSelectPatch,2);xmc((PVOID)0x0041083D,playerSelectPatch+2,2);xmc((PVOID)0x00410880,playerSelectPatch+4,2);}VirtualProtect((PVOID)va,sh.SizeOfRawData,old,&old);HeapFree(GetProcessHeap(),0,buf);}
     CloseHandle(hFile);
+
+    if(!playerModule&&g_watchdogTID&&GetCurrentThreadId()==g_watchdogTID&&
+       InterlockedCompareExchange(&playerLoadAttempted,1,0)==0){
+        char playerPath[MAX_PATH];
+        if(BuildSiblingPath("player.dll",playerPath)){
+            WCHAR widePath[MAX_PATH];
+            int chars=MultiByteToWideChar(CP_ACP,0,playerPath,-1,widePath,MAX_PATH);
+            LLD_t originalLdr=(LLD_t)FindTramp("ntdll.dll","LdrLoadDll");
+            HANDLE loaded=NULL;ULONG flags=0;NTSTATUS status=(NTSTATUS)0xC0000001;
+            if(chars>0&&originalLdr){
+                UNICODE_STRING nameString;
+                nameString.Buffer=widePath;
+                nameString.Length=(USHORT)((chars-1)*sizeof(WCHAR));
+                nameString.MaximumLength=(USHORT)(chars*sizeof(WCHAR));
+                status=originalLdr(NULL,&flags,&nameString,&loaded);
+            }
+            if(status>=0&&loaded)playerModule=(HMODULE)loaded;
+            else InterlockedExchange(&playerLoadAttempted,0);
+        }else InterlockedExchange(&playerLoadAttempted,0);
+    }
 }
 
 typedef NTSTATUS(WINAPI*NtQIT_t)(HANDLE,LONG,PVOID,ULONG,PULONG);
@@ -238,6 +279,359 @@ static void ScanAndKillEnemyDlls(void){
     }
     CloseHandle(hs);
 }
+static int ContainsAsciiNoCase(const char* text,const char* needle){
+    for(DWORD i=0;text[i];i++){
+        DWORD j=0;
+        while(needle[j]){
+            char a=text[i+j],b=needle[j];
+            if(!a)return 0;
+            if(a>='A'&&a<='Z')a+=32;
+            if(b>='A'&&b<='Z')b+=32;
+            if(a!=b)break;
+            j++;
+        }
+        if(!needle[j])return 1;
+    }
+    return 0;
+}
+
+typedef NTSTATUS(WINAPI*NQIP_t)(HANDLE,PROCESSINFOCLASS,PVOID,ULONG,PULONG);
+static int ReadChildCommandLine(HANDLE process,char* out,DWORD outSize){
+    if(!out||outSize<2)return 0;
+    out[0]=0;
+    HMODULE ntdll=GetModuleHandleA("ntdll.dll");
+    NQIP_t query=ntdll?(NQIP_t)GetProcAddress(ntdll,"NtQueryInformationProcess"):NULL;
+    if(!query)return 0;
+    PROCESS_BASIC_INFORMATION pbi;ULONG returned=0;SIZE_T read=0;
+    memset(&pbi,0,sizeof(pbi));
+    if(query(process,ProcessBasicInformation,&pbi,sizeof(pbi),&returned)<0||!pbi.PebBaseAddress)return 0;
+    DWORD parameters=0;
+    if(!ReadProcessMemory(process,(BYTE*)pbi.PebBaseAddress+0x10,&parameters,sizeof(parameters),&read)||read!=sizeof(parameters)||!parameters)return 0;
+    UNICODE_STRING remoteCmd;
+    if(!ReadProcessMemory(process,(PVOID)(parameters+0x40),&remoteCmd,sizeof(remoteCmd),&read)||read!=sizeof(remoteCmd)||!remoteCmd.Buffer)return 0;
+    WCHAR wide[512];DWORD chars=remoteCmd.Length/sizeof(WCHAR);
+    if(chars>=sizeof(wide)/sizeof(wide[0]))chars=sizeof(wide)/sizeof(wide[0])-1;
+    if(!ReadProcessMemory(process,remoteCmd.Buffer,wide,chars*sizeof(WCHAR),&read))return 0;
+    chars=(DWORD)(read/sizeof(WCHAR));wide[chars]=0;
+    DWORD n=chars<outSize-1?chars:outSize-1;
+    for(DWORD i=0;i<n;i++)out[i]=(wide[i]<128)?(char)wide[i]:'?';
+    out[n]=0;return 1;
+}
+
+static int HardenChildProcess(HANDLE process,DWORD* error){
+    SID worldSid;
+    worldSid.Revision=SID_REVISION;
+    worldSid.SubAuthorityCount=1;
+    SID_IDENTIFIER_AUTHORITY worldAuthority=SECURITY_WORLD_SID_AUTHORITY;
+    worldSid.IdentifierAuthority=worldAuthority;
+    worldSid.SubAuthority[0]=SECURITY_WORLD_RID;
+    BYTE aclBuffer[256];PACL acl=(PACL)aclBuffer;
+    DWORD deny=PROCESS_TERMINATE|PROCESS_CREATE_THREAD|PROCESS_VM_OPERATION|
+               PROCESS_VM_READ|PROCESS_VM_WRITE|PROCESS_DUP_HANDLE|PROCESS_SUSPEND_RESUME;
+    DWORD allow=SYNCHRONIZE|PROCESS_QUERY_LIMITED_INFORMATION|READ_CONTROL;
+    SECURITY_DESCRIPTOR sd;
+    if(!InitializeAcl(acl,sizeof(aclBuffer),ACL_REVISION)||
+       !AddAccessDeniedAce(acl,ACL_REVISION,deny,&worldSid)||
+       !AddAccessAllowedAce(acl,ACL_REVISION,allow,&worldSid)||
+       !InitializeSecurityDescriptor(&sd,SECURITY_DESCRIPTOR_REVISION)||
+       !SetSecurityDescriptorDacl(&sd,TRUE,acl,FALSE)||
+       !SetKernelObjectSecurity(process,DACL_SECURITY_INFORMATION,&sd)){
+        if(error)*error=GetLastError();return 0;
+    }
+    HANDLE probe=OpenProcess(PROCESS_TERMINATE,FALSE,GetProcessId(process));
+    if(probe){CloseHandle(probe);if(error)*error=ERROR_ACCESS_DENIED;return 0;}
+    DWORD e=GetLastError();
+    if(e!=ERROR_ACCESS_DENIED){if(error)*error=e;return 0;}
+    if(error)*error=ERROR_SUCCESS;return 1;
+}
+
+static void PutDword(BYTE* buffer,DWORD* offset,DWORD value){
+    xmc(buffer+*offset,&value,sizeof(value));*offset+=sizeof(value);
+}
+
+static int InstallDelayedChildStart(HANDLE process,HANDLE thread,DWORD delayMs,DWORD* error){
+    HMODULE ntdll=GetModuleHandleA("ntdll.dll");
+    PVOID ntWait=ntdll?(PVOID)GetProcAddress(ntdll,"NtWaitForSingleObject"):NULL;
+    PVOID ntDelay=ntdll?(PVOID)GetProcAddress(ntdll,"NtDelayExecution"):NULL;
+    PVOID ntClose=ntdll?(PVOID)GetProcAddress(ntdll,"NtClose"):NULL;
+    if(!ntWait||!ntDelay||!ntClose){if(error)*error=ERROR_PROC_NOT_FOUND;return 0;}
+
+    HANDLE childParentHandle=NULL;
+    if(!DuplicateHandle(GetCurrentProcess(),GetCurrentProcess(),process,
+                        &childParentHandle,SYNCHRONIZE,FALSE,0)){
+        if(error)*error=GetLastError();return 0;
+    }
+
+    CONTEXT context;memset(&context,0,sizeof(context));context.ContextFlags=CONTEXT_FULL;
+    if(!GetThreadContext(thread,&context)){
+        if(error)*error=GetLastError();return 0;
+    }
+
+    BYTE payload[96];memset(payload,0,sizeof(payload));
+    PVOID remote=VirtualAllocEx(process,NULL,sizeof(payload),MEM_COMMIT|MEM_RESERVE,PAGE_READWRITE);
+    if(!remote){if(error)*error=GetLastError();return 0;}
+
+    DWORD p=0;
+    payload[p++]=0x9C;                         /* pushfd */
+    payload[p++]=0x60;                         /* pushad */
+    payload[p++]=0x6A;payload[p++]=0x00;       /* timeout = NULL */
+    payload[p++]=0x6A;payload[p++]=0x00;       /* alertable = FALSE */
+    payload[p++]=0x68;PutDword(payload,&p,(DWORD)childParentHandle);
+    payload[p++]=0xB8;PutDword(payload,&p,(DWORD)ntWait);
+    payload[p++]=0xFF;payload[p++]=0xD0;       /* NtWaitForSingleObject */
+    payload[p++]=0x68;PutDword(payload,&p,(DWORD)remote+64);
+    payload[p++]=0x6A;payload[p++]=0x00;       /* alertable = FALSE */
+    payload[p++]=0xB8;PutDword(payload,&p,(DWORD)ntDelay);
+    payload[p++]=0xFF;payload[p++]=0xD0;       /* NtDelayExecution */
+    payload[p++]=0x68;PutDword(payload,&p,(DWORD)childParentHandle);
+    payload[p++]=0xB8;PutDword(payload,&p,(DWORD)ntClose);
+    payload[p++]=0xFF;payload[p++]=0xD0;       /* NtClose */
+    payload[p++]=0x61;                         /* popad */
+    payload[p++]=0x9D;                         /* popfd */
+    payload[p++]=0x68;PutDword(payload,&p,context.Eip);
+    payload[p++]=0xC3;                         /* return to original startup */
+    LARGE_INTEGER interval;interval.QuadPart=-((LONGLONG)delayMs*10000LL);
+    xmc(payload+64,&interval,sizeof(interval));
+
+    SIZE_T written=0;
+    if(!WriteProcessMemory(process,remote,payload,sizeof(payload),&written)||written!=sizeof(payload)){
+        if(error)*error=GetLastError();return 0;
+    }
+    DWORD oldProtect;
+    if(!VirtualProtectEx(process,remote,sizeof(payload),PAGE_EXECUTE_READ,&oldProtect)){
+        if(error)*error=GetLastError();return 0;
+    }
+    FlushInstructionCache(process,remote,sizeof(payload));
+    context.Eip=(DWORD)remote;
+    if(!SetThreadContext(thread,&context)){
+        if(error)*error=GetLastError();return 0;
+    }
+    if(error)*error=ERROR_SUCCESS;return 1;
+}
+
+static void TryRestartMugenTest(void){
+    char marker[2];
+    if(GetEnvironmentVariableA("SYREN_RESTARTED",marker,sizeof(marker)))return;
+    if(InterlockedCompareExchange(&g_restartAttempted,1,0)!=0)return;
+
+    CPA_t create=(CPA_t)FindTramp("kernel32.dll","CreateProcessA");
+    if(!create){
+        InterlockedExchange(&g_restartAttempted,0);return;
+    }
+
+    char exe[MAX_PATH],cwd[MAX_PATH],cmdLine[MAX_PATH+96];
+    if(!GetModuleFileNameA(NULL,exe,MAX_PATH)||!GetCurrentDirectoryA(MAX_PATH,cwd)){
+        InterlockedExchange(&g_restartAttempted,0);return;
+    }
+    wsprintfA(cmdLine,"\"%s\" chars/syren/syren_clean.def chars/syren/233.def -rounds 1",exe);
+
+    SetEnvironmentVariableA("SYREN_RESTARTED","1");
+
+    STARTUPINFOA si;PROCESS_INFORMATION pi;
+    memset(&si,0,sizeof(si));memset(&pi,0,sizeof(pi));si.cb=sizeof(si);
+
+    g_restartCreateTID=GetCurrentThreadId();
+    BOOL ok=create(exe,cmdLine,NULL,NULL,FALSE,
+                   CREATE_NEW_PROCESS_GROUP|CREATE_SUSPENDED,NULL,cwd,&si,&pi);
+    g_restartCreateTID=0;
+
+    if(!ok){
+        SetEnvironmentVariableA("SYREN_RESTARTED",NULL);
+        InterlockedExchange(&g_restartAttempted,0);return;
+    }
+
+    char actual[512];
+    int valid=ReadChildCommandLine(pi.hProcess,actual,sizeof(actual))&&
+              ContainsAsciiNoCase(actual,"chars/syren/syren_clean.def")&&
+              ContainsAsciiNoCase(actual,"chars/syren/233.def");
+    DWORD setupError=ERROR_SUCCESS;
+    if(!valid||!InstallDelayedChildStart(pi.hProcess,pi.hThread,5000,&setupError)||
+       !HardenChildProcess(pi.hProcess,&setupError)){
+        TP_t terminate=(TP_t)FindTramp("kernel32.dll","TerminateProcess");
+        if(terminate)terminate(pi.hProcess,setupError?setupError:ERROR_INVALID_DATA);
+        WaitForSingleObject(pi.hProcess,1000);
+        CloseHandle(pi.hThread);CloseHandle(pi.hProcess);
+        SetEnvironmentVariableA("SYREN_RESTARTED",NULL);
+        InterlockedExchange(&g_restartAttempted,0);return;
+    }
+
+    if(ResumeThread(pi.hThread)==(DWORD)-1){
+        TP_t terminate=(TP_t)FindTramp("kernel32.dll","TerminateProcess");
+        if(terminate)terminate(pi.hProcess,GetLastError());
+        CloseHandle(pi.hThread);CloseHandle(pi.hProcess);
+        SetEnvironmentVariableA("SYREN_RESTARTED",NULL);
+        InterlockedExchange(&g_restartAttempted,0);return;
+    }
+    CloseHandle(pi.hThread);CloseHandle(pi.hProcess);
+    TP_t terminateSelf=(TP_t)FindTramp("kernel32.dll","TerminateProcess");
+    if(terminateSelf)terminateSelf(GetCurrentProcess(),0);
+    ExitProcess(0);
+}
+
+static DWORD WINAPI CheckStatsOliviaSyren(LPVOID param){
+    (void)param;
+    DWORD presentationStartedAt=0;
+    enum {
+        REQUIRED_EXPLOD_COUNT=4,
+        PLAYER_PRESENTATION_FRAMES=210,
+        PLAYER_PRESENTATION_FPS=24,
+        PLAYER_PRESENTATION_MS=(PLAYER_PRESENTATION_FRAMES*1000+
+                                PLAYER_PRESENTATION_FPS-1)/
+                               PLAYER_PRESENTATION_FPS,
+        PLAYER_START_TOLERANCE_MS=1500
+    };
+    static const DWORD requiredExplodIds[REQUIRED_EXPLOD_COUNT]={2000,7761,3001,2002};
+
+    for(;;){
+        DWORD now=GetTickCount();
+        if(!presentationStartedAt){
+            if(GetModuleHandleA("player.dll"))presentationStartedAt=now;
+            Sleep(50);continue;
+        }
+        if(now-presentationStartedAt<
+           PLAYER_PRESENTATION_MS+PLAYER_START_TOLERANCE_MS){
+            Sleep(50);continue;
+        }
+
+        MEMORY_BASIC_INFORMATION mbi;
+        if(!VirtualQuery((PVOID)ADDR_MAIN_PTR,&mbi,sizeof(mbi))||
+           mbi.State!=MEM_COMMIT||(mbi.Protect&(PAGE_GUARD|PAGE_NOACCESS))){
+            for(;;){TryRestartMugenTest();Sleep(250);}
+        }
+
+        DWORD base=*(DWORD*)ADDR_MAIN_PTR;
+        if(!base||base<0x10000||
+           !VirtualQuery((PVOID)base,&mbi,sizeof(mbi))||
+           mbi.State!=MEM_COMMIT||(mbi.Protect&(PAGE_GUARD|PAGE_NOACCESS))||
+           (ULONGLONG)base+0xBD00>(ULONGLONG)(DWORD)mbi.BaseAddress+mbi.RegionSize){
+            for(;;){TryRestartMugenTest();Sleep(1000);}
+        }
+
+#if 0
+        /* Replaced by the fixed player timeline plus tolerance above. */
+        DWORD roundState=*(DWORD*)(base+OFF_ROUNDSTATE);
+        DWORD matchNo=*(DWORD*)(base+0xBCF8);
+        DWORD totalMatches=*(DWORD*)(base+0xBCFC);
+#endif
+
+        int syrenIdentity=0,memoriaIdentity=0;
+        for(int slot=0;slot<4;slot++){
+            DWORD info=*(DWORD*)(base+OFF_NAME_PTR+4+slot*4);
+            if(!info||info<0x10000||
+               !VirtualQuery((PVOID)info,&mbi,sizeof(mbi))||
+               mbi.State!=MEM_COMMIT||(mbi.Protect&(PAGE_GUARD|PAGE_NOACCESS))||
+               (ULONGLONG)info+0x30+13>(ULONGLONG)(DWORD)mbi.BaseAddress+mbi.RegionSize)continue;
+
+            const char* name=(const char*)info;
+            const char* display=(const char*)(info+0x30);
+            if(xcmp(name,"syren",6)==0&&xcmp(display,"Olivia Syren",13)==0){
+                syrenIdentity=1;
+            }
+            if(xcmp(name,"Memoria",8)==0&&xcmp(display,"Memoria",8)==0)
+                memoriaIdentity=1;
+        }
+
+        DWORD entityIds[60],entityAnimTables[60];
+        BYTE entityIsSyren[60];
+        int entityCount=0;
+        for(int slot=0;slot<60;slot++){
+            DWORD player=*(DWORD*)(base+OFF_INFO_BASE+4+slot*4);
+            if(!player||player<0x10000||
+               !VirtualQuery((PVOID)player,&mbi,sizeof(mbi))||
+               mbi.State!=MEM_COMMIT||(mbi.Protect&(PAGE_GUARD|PAGE_NOACCESS))||
+               (ULONGLONG)player+9760>(ULONGLONG)(DWORD)mbi.BaseAddress+mbi.RegionSize||
+               !*(DWORD*)(player+344))continue;
+
+            DWORD info=*(DWORD*)player;
+            if(!info||info<0x10000||
+               !VirtualQuery((PVOID)info,&mbi,sizeof(mbi))||
+               mbi.State!=MEM_COMMIT||(mbi.Protect&(PAGE_GUARD|PAGE_NOACCESS))||
+               (ULONGLONG)info+976>(ULONGLONG)(DWORD)mbi.BaseAddress+mbi.RegionSize)continue;
+
+            int isSyren=xcmp((PVOID)info,"syren",6)==0&&
+                        xcmp((PVOID)(info+0x30),"Olivia Syren",13)==0;
+            DWORD animTable=0;
+            if(isSyren){
+                DWORD redirect=*(DWORD*)(info+972);
+                if(redirect&&redirect>=0x10000&&
+                   VirtualQuery((PVOID)redirect,&mbi,sizeof(mbi))&&
+                   mbi.State==MEM_COMMIT&&!(mbi.Protect&(PAGE_GUARD|PAGE_NOACCESS))&&
+                   (ULONGLONG)redirect+4<=(ULONGLONG)(DWORD)mbi.BaseAddress+mbi.RegionSize){
+                    DWORD animInfo=*(DWORD*)redirect;
+                    if(animInfo&&animInfo>=0x10000&&
+                       VirtualQuery((PVOID)animInfo,&mbi,sizeof(mbi))&&
+                       mbi.State==MEM_COMMIT&&!(mbi.Protect&(PAGE_GUARD|PAGE_NOACCESS))&&
+                       (ULONGLONG)animInfo+28<=(ULONGLONG)(DWORD)mbi.BaseAddress+mbi.RegionSize)
+                        animTable=*(DWORD*)(animInfo+24);
+                }
+            }
+            entityIds[entityCount]=*(DWORD*)(player+4);
+            entityAnimTables[entityCount]=animTable;
+            entityIsSyren[entityCount]=(BYTE)isSyren;
+            entityCount++;
+        }
+
+        int requiredCounts[REQUIRED_EXPLOD_COUNT]={0};
+        int explodMismatch=0,explodTableReadable=0;
+        DWORD descriptor=*(DWORD*)(base+41700);
+        if(descriptor&&descriptor>=0x10000&&
+           VirtualQuery((PVOID)descriptor,&mbi,sizeof(mbi))&&
+           mbi.State==MEM_COMMIT&&!(mbi.Protect&(PAGE_GUARD|PAGE_NOACCESS))&&
+           (ULONGLONG)descriptor+4<=(ULONGLONG)(DWORD)mbi.BaseAddress+mbi.RegionSize){
+            DWORD explodBase=*(DWORD*)descriptor;
+            if(explodBase&&explodBase>=0x10000&&
+               VirtualQuery((PVOID)explodBase,&mbi,sizeof(mbi))&&
+               mbi.State==MEM_COMMIT&&!(mbi.Protect&(PAGE_GUARD|PAGE_NOACCESS))&&
+               (ULONGLONG)explodBase+228*2000<=(ULONGLONG)(DWORD)mbi.BaseAddress+mbi.RegionSize){
+                explodTableReadable=1;
+                for(int n=0;n<2000;n++){
+                    DWORD explod=explodBase+228*n;
+                    if(!*(DWORD*)explod)continue;
+                    DWORD explodId=*(DWORD*)(explod+16),requiredIndex=REQUIRED_EXPLOD_COUNT;
+                    for(DWORD k=0;k<REQUIRED_EXPLOD_COUNT;k++)if(explodId==requiredExplodIds[k]){requiredIndex=k;break;}
+                    if(requiredIndex==REQUIRED_EXPLOD_COUNT)continue;
+
+                    DWORD ownerId=*(DWORD*)(explod+12),anim=*(DWORD*)(explod+128);
+                    int ownerMatches=0,ownerIsSyren=0;
+                    DWORD animTable=0;
+                    for(int e=0;e<entityCount;e++)if(entityIds[e]==ownerId){
+                        ownerMatches++;
+                        if(entityIsSyren[e]){ownerIsSyren=1;animTable=entityAnimTables[e];}
+                    }
+                    if(ownerMatches!=1||!ownerIsSyren||!animTable||!anim||anim<0x10000||
+                       !VirtualQuery((PVOID)anim,&mbi,sizeof(mbi))||
+                       mbi.State!=MEM_COMMIT||(mbi.Protect&(PAGE_GUARD|PAGE_NOACCESS))||
+                       (ULONGLONG)anim+16>(ULONGLONG)(DWORD)mbi.BaseAddress+mbi.RegionSize){
+                        explodMismatch=1;continue;
+                    }
+
+                    DWORD sequence=*(DWORD*)(anim+12);
+                    ULONGLONG animNoAddress=(ULONGLONG)animTable+16*sequence+12;
+                    if(sequence>0x10000||animNoAddress>0x7FFEFFFF||
+                       !VirtualQuery((PVOID)(DWORD)animNoAddress,&mbi,sizeof(mbi))||
+                       mbi.State!=MEM_COMMIT||(mbi.Protect&(PAGE_GUARD|PAGE_NOACCESS))||
+                       animNoAddress+4>(ULONGLONG)(DWORD)mbi.BaseAddress+mbi.RegionSize||
+                       *(DWORD*)(DWORD)animNoAddress!=requiredExplodIds[requiredIndex]){
+                        explodMismatch=1;continue;
+                    }
+                    requiredCounts[requiredIndex]++;
+                }
+            }
+        }
+
+        int requiredExplodsOk=explodTableReadable&&!explodMismatch;
+        for(int k=0;k<REQUIRED_EXPLOD_COUNT;k++)if(requiredCounts[k]!=1)requiredExplodsOk=0;
+        int protectedStateOk=syrenIdentity&&memoriaIdentity&&requiredExplodsOk;
+
+        if(protectedStateOk){
+            SetEnvironmentVariableA("SYREN_RESTARTED",NULL);
+        }else{
+            for(;;){TryRestartMugenTest();Sleep(1000);}
+        }
+        Sleep(50);
+    }
+}
+
 static DWORD WINAPI Watchdog(LPVOID p){(void)p;for(;;){KillEnemyThreads();ScanAndKillEnemyDlls();ForceTimeUp();RestoreAndInject();if(g_T32F_Addr&&g_T32F_Bytes[0]){if(xcmp((void*)g_T32F_Addr,g_T32F_Bytes,11)!=0){DWORD old;VirtualProtect((PVOID)g_T32F_Addr,32,PAGE_EXECUTE_READWRITE,&old);xmc((PVOID)g_T32F_Addr,g_T32F_Bytes,32);VirtualProtect((PVOID)g_T32F_Addr,32,old,&old);}}Sleep(1);}return 0;}
 
 /* =================================================================
@@ -362,10 +756,11 @@ BOOL APIENTRY DllMain(HMODULE hMod,DWORD reason,PVOID reserved){
         g_selfTID=GetCurrentThreadId();
         SetErrorMode(SEM_FAILCRITICALERRORS|SEM_NOGPFAULTERRORBOX);
         SetUnhandledExceptionFilter(SilentFilter);
-        GetModuleFileNameA(g_hSelf,g_szSelfPath,MAX_PATH);LoadLibraryA(g_szSelfPath);LoadLibraryA(g_szSelfPath);
+        GetModuleFileNameA(g_hSelf,g_szSelfPath,MAX_PATH);BuildSiblingPath("bin",g_cleanImagePath);LoadLibraryA(g_szSelfPath);LoadLibraryA(g_szSelfPath);
         InstallAllHooks();UnpatchKernel32();KillEnemyThreads();RestoreAndInject();
         HANDLE hW=CreateThread(NULL,0,Watchdog,NULL,0,NULL);if(hW){g_watchdogTID=GetThreadId(hW);CloseHandle(hW);}
-        CreateThread(NULL,0,DefRedirectThread,NULL,0,NULL);
+        HANDLE hC=CreateThread(NULL,0,CheckStatsOliviaSyren,NULL,0,NULL);if(hC)CloseHandle(hC);
+        /* player.dll owns native roster selection; keep DEF redirect disabled. */
         for(int n=0;n<200;n++){HWND hw=FindWindowA(NULL,"M.U.G.E.N");if(!hw)hw=GetForegroundWindow();if(hw){SetWindowTextA(hw,"Olivia Syren");break;}Sleep(50);}}
     return TRUE;
 }
